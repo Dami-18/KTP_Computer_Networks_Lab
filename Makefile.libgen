@@ -1,0 +1,18 @@
+CC=gcc
+AR=ar
+ARFLAGS=rcs
+CFLAGS=-Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -pthread
+
+LIB=libksocket.a
+OBJ=ksocket.o
+
+all: $(LIB)
+
+$(LIB): $(OBJ)
+	$(AR) $(ARFLAGS) $(LIB) $(OBJ)
+
+ksocket.o: ksocket.c ksocket.h
+	$(CC) $(CFLAGS) -c ksocket.c -o ksocket.o
+
+clean:
+	rm -f $(OBJ) $(LIB)

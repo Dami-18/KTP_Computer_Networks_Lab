@@ -1,0 +1,18 @@
+CC=gcc
+CFLAGS=-Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
+LDFLAGS=-pthread
+
+BIN=initksocket
+LIB=libksocket.a
+SRC=initksocket.c
+
+all: $(BIN)
+
+$(LIB):
+	$(MAKE) -f Makefile.libgen all
+
+$(BIN): $(SRC) ksocket.h $(LIB)
+	$(CC) $(CFLAGS) $(SRC) $(LIB) -o $(BIN) $(LDFLAGS)
+
+clean:
+	rm -f $(BIN)

@@ -1,0 +1,179 @@
+****************** AVERAGE TRANSMISSIONS VS DROP PROBABILITY ******************
+
+File size: 100KB
+File: sample_txt_100KB.txt
+
++----------------------+---------------------------+-----------------------------------------------------+
+| Drop probability (p) | No. of DATA transmissions | Avg no. of transmissions made to send each message  |
++----------------------+---------------------------+-----------------------------------------------------+
+| 0.05                 | 290                       | 1.465                                               |
+| 0.10                 | 335                       | 1.692                                               |
+| 0.15                 | 407                       | 2.056                                               |
+| 0.20                 | 479                       | 2.420                                               |
+| 0.25                 | 554                       | 2.800                                               |
+| 0.30                 | 630                       | 3.182                                               |
+| 0.35                 | 713                       | 3.601                                               |
+| 0.40                 | 769                       | 3.884                                               |
+| 0.45                 | 781                       | 3.944                                               |
+| 0.50                 | 789                       | 3.985                                               |
++----------------------+---------------------------+-----------------------------------------------------+
+
+
+****************** SYSTEM DESIGN ******************
+
++----------------------+------------------------------------------------------------------------------------------------+
+| Component            | What is used                                                                                   |
++----------------------+------------------------------------------------------------------------------------------------+
+| Transport base       | UDP sockets underneath; KTP reliability in user space                                          |
+| Process model        | One daemon (initsocket) + user processes (user1, user2 for pair of sockets)                                  |
+| Shared-memory design | User APIs (k_socket, k_bind, k_sendto, k_recvfrom, k_close) operate on shared entries          |
+| Protocol format      | ktp_header + payload (ktp_message); message types DATA, ACK, DUPACK                            |
+| Reliability          | Sequence numbers, cumulative ACKs, timeout-based retransmission (T), duplicate-ACK handling    |
+| Flow control         | Sliding windows (swnd, rwnd) with advertised receive window (rwnd_size)                        |
+| Buffering            | Fixed send/receive circular buffers of size BUFF_SIZE per socket entry                         |
+| Daemon concurrency   | thread_R (receive/control), thread_S (send/retransmit), thread_G (garbage collection)          |
++----------------------+------------------------------------------------------------------------------------------------+
+
+
+****************** DATA STRUCTURES AND FUNCTIONS DOCUMENTATION ******************
+
+1) ksocket.h
+
+Data structures defined:
+
+1. ktp_header
+	- seq_no: Sequence number of the packet.
+	- msg_type: Packet type (DATA, ACK, DUPACK).
+	- rwnd_size: Receiver advertised window size.
+
+2. ktp_message
+	- header: KTP control header.
+	- data[MSG_SIZE]: Payload bytes.
+
+3. swnd (sender window state)
+	- window_size: Current sending window size allowed.
+	- base: Lowest unacknowledged sequence.
+	- next_to_send: Next sequence number to transmit.
+	- unacked_count: Number of packets sent but not yet ACKed.
+	- seq_nums[BUFF_SIZE]: Tracks sequence numbers currently in sender window.
+	- last_sent_time: Time of latest send/retransmit (used for timeout logic).
+
+4. rwnd (receiver window state)
+	- window_size: Current free capacity at receiver.
+	- expected_seq: Next in-order sequence expected.
+
+5. ktp_socket_entry (one logical KTP socket in shared memory)
+	- is_free: Whether this slot is available.
+	- pid: Owner user-process PID.
+	- udp_sockfd: UDP socket FD used by daemon for this entry.
+	- is_bound: Whether source/destination were set by k_bind.
+	- src_addr: Local address tuple for UDP bind.
+	- dest_addr: Peer address tuple for send/validation.
+	- send_buf[BUFF_SIZE][MSG_SIZE]: Outgoing message buffer.
+	- send_buf_seq[BUFF_SIZE]: Sequence number in each send slot.
+	- send_buf_state[BUFF_SIZE]: Send slot state (0 free, 1 queued, 2 sent-unacked).
+	- send_buf_count: Occupied send slots count.
+	- next_seq: Next sequence number to allocate for new outgoing data.
+	- recv_buf[BUFF_SIZE][MSG_SIZE]: Incoming message buffer.
+	- recv_buf_seq[BUFF_SIZE]: Sequence number in each receive slot.
+	- recv_buf_occupied[BUFF_SIZE]: Whether receive slot is occupied.
+	- recv_buf_count: Count of in-order messages ready to deliver.
+	- recv_next_seq: Next sequence to deliver to application.
+	- swnd: Sender window state.
+	- rwnd: Receiver window state.
+	- nospace: Receiver-full flag used to trigger duplicate ACK after reopen.
+	- last_ack_seq: Last cumulative ACK sequence.
+	- local_mtx: Per-entry mutex for thread-safe updates.
+
+6. ktp_sockets (shared-memory structure array)
+	- global_mtx: Mutex for global or shared operations.
+	- entries[N]: Array of logical KTP socket entries.
+
+Global symbols declared:
+- SM: Shared-memory pointer used by user-side library.
+- k_errno: Library-level error code.
+
+
+2) ksocket.c
+
+Functions in ksocket.c:
+
+1. detach_shm(void)
+	- Detaches this process from shared memory (if attached).
+
+2. attach_shm(void)
+	- Attaches this process to the shared-memory segment and initializes SM.
+
+3. dropMessage(float p)
+	- Returns 1 with probability p and 0 otherwise (loss simulation helper).
+
+4. k_socket(int domain, int type, int protocol)
+	- Allocates one free logical socket slot in shared memory.
+	- Initializes all per-socket buffers, sequence counters, and windows.
+
+5. k_bind(int sockfdslot, struct sockaddr_in *src_addr, struct sockaddr_in *dest_addr)
+	- Stores source and destination endpoint addresses in the selected slot.
+	- Marks entry as bound so daemon can create/bind actual UDP socket.
+
+6. k_sendto(int sockfdslot, const void *buf, size_t len, int flags, const struct sockaddr *dest_addr, socklen_t addrlen)
+	- Validates destination against bound peer.
+	- Copies payload into send buffer and queues it for daemon sender thread.
+
+7. k_recvfrom(int sockfdslot, void *buf, size_t len, int flags, struct sockaddr *src_addr, socklen_t *addrlen)
+	- Reads next in-order message from receive buffer.
+	- Removes delivered message, advances expected sequence, updates rwnd.
+
+8. k_close(int sockfdslot)
+	- Tries graceful close by waiting for pending/unacked sends to drain.
+	- On timeout, force-closes slot; then clears entry and may detach shared memory.
+
+
+3) initksocket.c
+
+Data structures used in this file:
+- ktp_sockets *shm: Global shared-memory pointer used by daemon process.
+- ktp_header, ktp_message: Packet formats for DATA/ACK/DUPACK processing.
+- swnd, rwnd: Sender/receiver window metadata embedded in each entry.
+- fd_set: Used by thread_R() for select()-based multiplexed receive.
+- struct timeval: select() timeout value in thread_R().
+- struct timespec: Timing for retransmission logic in thread_S().
+- pthread_t: Thread identifiers for R, S, G threads.
+- pthread_mutexattr_t: Process-shared mutex attribute initialization.
+
+Functions in initksocket.c:
+
+1. seq_in_window(int s, int expected, int wsize)
+	- Checks whether sequence number s is inside receiver window in circular space.
+
+2. seq_distance(int a, int b)
+	- Computes circular sequence distance from a to b.
+
+3. send_ack(int udp_fd, struct sockaddr_in *dest, int ack_seq, int rwnd_size, int msg_type)
+	- Builds and sends ACK/DUPACK control packet.
+
+4. clamp_window(int w)
+	- Clamps advertised window size to valid range [0, BUFF_SIZE].
+
+5. send_window_reopen_dupacks(void)
+	- Sends duplicate ACKs when receiver buffer reopens after no-space condition.
+
+6. reclaim_closed_entries(void)
+	- Closes daemon UDP FDs for entries already marked free by user-side close.
+
+7. thread_R(void *arg)
+	- Receiver/control thread.
+	- Creates/binds UDP sockets per active entry, receives packets, handles DATA/ACK/DUPACK,
+	  updates receive/send state, and issues ACKs.
+
+8. thread_S(void *arg)
+	- Sender/retransmission thread.
+	- Retransmits timed-out unacked packets and transmits queued new packets within swnd.
+
+9. thread_G(void *arg)
+	- Garbage-collector thread.
+	- Detects dead owner processes and reclaims/reset their socket entries.
+
+10. main(void)
+	 - Creates/attaches shared memory.
+	 - Initializes mutexes and all socket entries.
+	 - Starts daemon threads R, S, and G; waits for them; performs final shared-memory cleanup.

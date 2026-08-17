@@ -1,0 +1,20 @@
+CC=gcc
+CFLAGS=-Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
+LDFLAGS=-pthread
+
+LIB=libksocket.a
+USERS=user1 user2
+
+all: $(USERS)
+
+$(LIB):
+	$(MAKE) -f Makefile.lib all
+
+user1: user1.c ksocket.h $(LIB)
+	$(CC) $(CFLAGS) user1.c $(LIB) -o user1 $(LDFLAGS)
+
+user2: user2.c ksocket.h $(LIB)
+	$(CC) $(CFLAGS) user2.c $(LIB) -o user2 $(LDFLAGS)
+
+clean:
+	rm -f $(USERS)
